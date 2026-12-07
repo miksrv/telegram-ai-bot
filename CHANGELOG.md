@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-07
+
+### Added
+
+- Bans stored in the database (`user_profile.banned_at`): `/ban @username|<ID>`,
+  `/unban`, and `/ban` alone to list bans, for admins in a DM. A banned user is
+  ignored everywhere, in groups and in DMs.
+- Group context: when addressed, the bot also sees the latest chat messages
+  written since its last reply (`GROUP_CONTEXT_*`).
+- `DB_PATH` to override the SQLite location.
+
+### Changed
+
+- OpenAI defaults: `gpt-6-luna` for text and vision (`OPENAI_REASONING_EFFORT`,
+  default `none`) and `gpt-image-2.6-sunburst` for `/image`.
+- The bot is always TARS: the character lives in `core/prompts.py`.
+- Profiles: interests and notes are capped (`PROFILE_MAX_INTERESTS`,
+  `PROFILE_NOTES_MAX_CHARS`), notes describe the person, and facts are read
+  from all of the user's recent turns. User turns carry real names.
+- `/image` in a DM is admin-only; star charts work in any DM.
+- Shorter, corrected README, CLAUDE.md and `.env.example`.
+
+### Removed
+
+- Swappable personas (`PERSONA`, `personas/`).
+- `BLOCKED_USER_IDS`: use `/ban` (a leftover value only logs a warning).
+- The outdated systemd unit `telegram-bot.service` (production runs in Docker).
+
 ## [1.2.1] - 2026-11-03
 
 ### Added
