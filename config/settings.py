@@ -39,7 +39,6 @@ BOT_TOKEN = require_env("BOT_TOKEN")
 WEATHER_API_KEY = require_env("WEATHER_API_KEY")
 ALLOWED_CHAT_IDS = parse_chat_ids(require_env("ALLOWED_CHAT_IDS"))
 ADMIN_IDS = parse_chat_ids(require_env("ADMIN_IDS"), "ADMIN_IDS")
-# Users the bot completely ignores (optional, comma-separated numeric Telegram user IDs).
 # Bans used to be a BLOCKED_USER_IDS list here; they now live in the database (user_profile.banned_at,
 # managed with /ban and /unban). Warn so a leftover entry is not mistaken for an active ban.
 if os.getenv("BLOCKED_USER_IDS", "").strip():

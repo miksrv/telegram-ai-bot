@@ -35,6 +35,7 @@ from core.prompts import (
 )
 from database.db import get_chat_messages_since, get_recent_messages, get_recent_user_messages
 from database.profile_repo import (
+    db_get_banned_among,
     db_get_display_names,
     db_get_user_profile,
     db_increment_message_count,
@@ -354,7 +355,7 @@ class TARSBrain:
     # Context building (for both text and vision)
     # --------------------------------------------------
     def _build_user_context(self, chat_id, user_id, identity, message_id=None):
-        chat_history = memory.get_chat_history(chat_id)
+        chat_history = self._without_banned(memory.get_chat_history(chat_id))
 
         identity_block = self._format_identity(identity)
 
@@ -383,6 +384,23 @@ class TARSBrain:
             profile_summary += f"\n{earlier_block}"
 
         return chat_history, identity_block, profile_summary, profile, user_names, group_lines
+
+    @staticmethod
+    def _without_banned(chat_history: list) -> list:
+        """Drops a banned user's turns from the window. The ban gate stops new messages, but chat memory
+        still holds what they wrote before the ban, and the bot's answers to them (stored under their
+        user_id too) would repeat it. A DB error keeps the window as it is (logged)."""
+        ids = {uid for uid, _role, _text in chat_history if uid}
+        if not ids:
+            return chat_history
+        try:
+            banned = db_get_banned_among(ids)
+        except Exception:
+            logging.exception("Ban lookup for the chat window failed")
+            return chat_history
+        if not banned:
+            return chat_history
+        return [entry for entry in chat_history if entry[0] not in banned]
 
     @staticmethod
     def _format_identity(identity: dict) -> str:

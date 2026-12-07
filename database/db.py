@@ -734,11 +734,6 @@ def ensure_user_profile_exists(
 
 
 # ==========================================================
-# IMAGE GENERATION USAGE (/image daily quota)
-# ==========================================================
-
-
-# ==========================================================
 # BANS
 # ==========================================================
 
@@ -750,6 +745,23 @@ def is_user_banned(user_id: int) -> bool:
     try:
         row = conn.execute("SELECT banned_at FROM user_profile WHERE user_id = ?", (user_id,)).fetchone()
         return bool(row and row[0])
+    finally:
+        conn.close()
+
+
+def get_banned_among(user_ids) -> set:
+    """The banned users among `user_ids`, in one query. Used to drop a banned user's turns from the
+    in-RAM chat memory, which still holds what they wrote before the ban."""
+    ids = [uid for uid in set(user_ids) if uid]
+    if not ids:
+        return set()
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT user_id FROM user_profile WHERE banned_at > 0 AND user_id IN ({placeholders})", ids
+        ).fetchall()
+        return {r[0] for r in rows}
     finally:
         conn.close()
 
@@ -815,6 +827,11 @@ def find_users_by_username(username: str) -> list:
         return [{"user_id": r[0], "first_name": r[1] or "", "username": r[2] or "", "banned_at": r[3]} for r in rows]
     finally:
         conn.close()
+
+
+# ==========================================================
+# IMAGE GENERATION USAGE (/image daily quota)
+# ==========================================================
 
 
 def _today_utc() -> str:

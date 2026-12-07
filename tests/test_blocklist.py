@@ -125,6 +125,34 @@ def test_recent_messages_skip_banned_user():
     assert [m["text"] for m in db.get_chat_messages_since(chat_id, 0, 10)] == ["сообщение обычного"]
 
 
+def test_chat_window_drops_banned_user_turns():
+    """Chat memory still holds what a user wrote before the ban; neither it nor the bot's answer
+    to it (stored under the same user_id) reaches the prompt."""
+    from core.brain import TARSBrain
+
+    ban_user(9_000_031)
+    window = [
+        (9_000_031, "user", "слова забаненного"),
+        (9_000_031, "assistant", "ответ забаненному"),
+        (9_000_032, "user", "обычный вопрос"),
+        (9_000_032, "assistant", "обычный ответ"),
+        (0, "assistant", "проактивный пост"),
+    ]
+    assert TARSBrain._without_banned(window) == window[2:]
+    assert db.get_banned_among({9_000_031, 9_000_032, 0}) == {9_000_031}
+
+
+def test_chat_window_kept_when_ban_lookup_fails(monkeypatch):
+    from core import brain as brain_module
+
+    def boom(_ids):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(brain_module, "db_get_banned_among", boom)
+    window = [(1, "user", "a"), (1, "assistant", "b")]
+    assert brain_module.TARSBrain._without_banned(window) == window
+
+
 def test_quoted_text_dropped_for_banned_author():
     ban_user(111)
     quoted = SimpleNamespace(from_user=SimpleNamespace(id=111), text="секрет", caption=None)
@@ -204,6 +232,16 @@ def test_ban_without_argument_lists_banned(bot):
     ban_user(4242)
     ban_handler.handle_ban(bot, _cmd("/ban"))
     assert "Тролль (@troll, ID 4242)" in _reply(bot)
+
+
+def test_ban_list_shows_only_latest_bans():
+    users = [
+        {"user_id": i, "first_name": f"U{i}", "username": "", "banned_at": 1_700_000_000 - i} for i in range(1, 26)
+    ]
+    text = ban_handler._format_banned(users)
+    assert text.startswith(f"Забанены (последние {ban_handler.BAN_LIST_LIMIT} из 25):")
+    assert "ID 1)" in text and f"ID {ban_handler.BAN_LIST_LIMIT})" in text
+    assert f"ID {ban_handler.BAN_LIST_LIMIT + 1})" not in text
 
 
 def test_unban(bot):

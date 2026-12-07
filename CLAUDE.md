@@ -69,7 +69,7 @@ Default models (override with `*_MODEL_TEXT`/`*_MODEL_VISION`):
 ### Bans
 `user_profile.banned_at` (0 = not banned, else ban time). `services/telegram_service.py` registers `_blocked_user_handler` **first** with `func=utils.blocklist.is_blocked_user` (one DB lookup per message); telebot runs only the first matching handler, so a banned user's message never reaches anything else: no reply, reaction, storage or profile update, in groups and in DMs. A DB error lets the message through (logged). Reads of `messages` that feed prompts or reply targets exclude banned users (`_blocked_user_clause`), and `message_handler._quoted_text` drops a quoted banned user's text. New handlers need no extra check while the gate stays first.
 
-`handlers/ban_handler.py`, admins in a DM only: `/ban @username|<ID>`, `/unban …`, `/ban` alone lists bans. Always stored by ID; `@username` is resolved from known profiles (`find_users_by_username`, case-insensitive) because the Bot API has no lookup; unknown or ambiguous usernames ask for the ID. Admins and the bot cannot be banned. In groups the commands are ignored silently; they are not in the `/` menu.
+`handlers/ban_handler.py`, admins in a DM only: `/ban @username|<ID>`, `/unban …`, `/ban` alone lists the latest `BAN_LIST_LIMIT` (10) bans. Always stored by ID; `@username` is resolved from known profiles (`find_users_by_username`, case-insensitive) because the Bot API has no lookup; unknown or ambiguous usernames ask for the ID. Admins and the bot cannot be banned. In groups the commands are ignored silently; they are not in the `/` menu.
 
 ### Conversational message
 1. `message_handler.handle_message`: access checks → observe block (saves the message to `messages` if the chat is in `PROACTIVE_CHAT_IDS`, it is text, not a command, and has ≥ `PROACTIVE_MIN_WORD_COUNT` words or ≥ `PROACTIVE_MIN_CHAR_COUNT` chars) → reaction (below) → trigger/reply check → cooldown. For a reply, the quoted text goes to `brain.think` as `reply_to_text`.
@@ -138,7 +138,7 @@ Required: `BOT_TOKEN`, `WEATHER_API_KEY`, `ALLOWED_CHAT_IDS`, `ADMIN_IDS`, plus 
 ## Versioning & releases
 
 - `VERSION` holds `MAJOR.MINOR.PATCH`; `/status` shows it.
-- Before opening a PR: bump `VERSION` and add a `CHANGELOG.md` entry (Keep a Changelog, English only) in the same branch.
+- Before opening a PR: bump `VERSION` and add a `CHANGELOG.md` entry in the same branch. English only, newest first: `## X.Y.Z` (no date), then `### Major Changes` / `### Minor Changes` / `### Patch Changes` (features of a minor release under Minor, its fixes under Patch), one single-line bullet per change, `Area: what changed`.
 - After merge: on `main`, tag the merge commit `vX.Y.Z` (annotated), push the tag, `gh release create vX.Y.Z --title vX.Y.Z --notes <changelog section>`.
 
 ## Roadmap

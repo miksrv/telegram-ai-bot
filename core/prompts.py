@@ -7,7 +7,7 @@ starmap online status), kept here rather than in brain.py so capability wording 
 in exactly one place. Prompt text is English; replies stay Russian.
 """
 
-from config.settings import IMAGE_GEN_ENABLED
+from config.settings import IMAGE_GEN_ENABLED, PROFILE_MAX_INTERESTS
 from services.mqtt_service import is_starmap_online
 
 # ==========================================================
@@ -177,7 +177,9 @@ MOOD_RULE = (
 GENERAL_INSTRUCTIONS = (
     """Instructions:
 - "reply" should be informative, engaging, and easy to read; expand explanations when it improves clarity. {bot_humor}
-- "profile_update" scores are judged from their latest message; "friendliness" is their warmth toward you and the community. "interests" lists only lasting interests seen across their messages (at most 10), never the one-off subject of a single message.
+- "profile_update" scores are judged from their latest message; "friendliness" is their warmth toward you and the community. "interests" lists only lasting interests seen across their messages (at most """
+    + str(PROFILE_MAX_INTERESTS)
+    + """), never the one-off subject of a single message.
 - "notes" is your memory of this person, rewritten in full each time: keep what is still true from the Notes in the user card and add what you learned. Knowledge about them first (who they are, what they do, observe or build, their views, shared jokes), communication style last and brief (ты/вы, length). At most ~300 characters, never a transcript.
 - "facts": read all of this person's messages in the conversation above (their turns start with their name), not only the latest. Send only keys that are new or changed; omit unchanged keys; send null/empty to remove one.
 """

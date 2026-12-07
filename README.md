@@ -44,7 +44,7 @@ Star-chart commands appear in the `/` menu only while starmap-service reports `o
 | `/stats` | Allowed chats, admin DM | Database statistics |
 | `/status` | Allowed chats, admin DM | CubeSat telemetry and bot version |
 | `/photo [overlay]` | Allowed chats, admin DM | Photo from the CubeSat camera |
-| `/ban @username\|<ID>`, `/unban …` | Admin DM | Ban or unban a user; `/ban` alone lists bans |
+| `/ban @username\|<ID>`, `/unban …` | Admin DM | Ban or unban a user; `/ban` alone lists the latest 10 bans |
 
 ## Access control
 

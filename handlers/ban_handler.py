@@ -69,13 +69,20 @@ def _allowed(bot: TeleBot, message: types.Message) -> bool:
     return True
 
 
+# /ban lists only the latest bans, so the reply stays well under Telegram's 4096-character limit.
+BAN_LIST_LIMIT = 10
+
+
 def _format_banned(users: list) -> str:
+    """`users` come newest ban first (get_banned_users); only the first BAN_LIST_LIMIT are listed."""
     if not users:
         return "Забаненных пользователей нет.\n\n" + USAGE
+    shown = users[:BAN_LIST_LIMIT]
     lines = [
-        f"- {_label(u)}, с {datetime.fromtimestamp(u['banned_at']).astimezone().strftime('%d.%m.%Y')}" for u in users
+        f"- {_label(u)}, с {datetime.fromtimestamp(u['banned_at']).astimezone().strftime('%d.%m.%Y')}" for u in shown
     ]
-    return "Забанены:\n" + "\n".join(lines) + "\n\n" + USAGE
+    header = "Забанены:" if len(users) <= BAN_LIST_LIMIT else f"Забанены (последние {len(shown)} из {len(users)}):"
+    return header + "\n" + "\n".join(lines) + "\n\n" + USAGE
 
 
 def handle_ban(bot: TeleBot, message: types.Message):
