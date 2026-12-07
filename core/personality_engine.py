@@ -123,7 +123,7 @@ class PersonalityEngine:
         return rules.get((experience or "").strip().lower(), "")
 
     # ----------------------------
-    # ATTITUDE (who this person is to the bot; the active persona says how to treat them)
+    # ATTITUDE (who this person is to the bot; core.prompts.TARS_ATTITUDES says how to treat them)
     # ----------------------------
 
     # Tags the model may put in a reply's "mood" field (tone of the user's latest message).
@@ -161,7 +161,7 @@ class PersonalityEngine:
     def attitudes(cls, profile: dict, now: float = None) -> list:
         """(key, why) pairs describing this person, in priority order: the mood held from their
         recent messages first, then long-term reputation ("habitually"), then familiarity and
-        expertise. Keys match the persona file's "## attitudes" entries. The tone of the message
+        expertise. Keys match core.prompts.TARS_ATTITUDES. The tone of the message
         being answered is not known yet (the model tags it in the same call), so build_attitude_note()
         covers it separately."""
         result = []
@@ -199,7 +199,7 @@ class PersonalityEngine:
 
     @classmethod
     def build_attitude_note(cls, profile: dict, attitude_texts: dict, name: str = "", now: float = None) -> str:
-        """The per-person note sent next to the persona reminder, built from the persona's own
+        """The per-person note sent next to the reminder, built from the bot's own
         `attitude_texts` (key -> how to treat such a person): who they are to you, plus how to react
         if the message being answered is itself rude/provocative/... "" when nothing applies."""
         known = [
@@ -238,30 +238,46 @@ class PersonalityEngine:
     # ----------------------------
 
     @classmethod
-    def build_prompt_rules(cls, profile: dict) -> str:
+    def build_prompt_rules(cls, profile: dict, attitude_texts: dict = None) -> str:
+        """Generic adaptive directives for the system prompt.
 
+        Most of them describe the same signals as the attitude note (rudeness, provocation,
+        off-topic, spam, newcomer/regular, beginner/expert). When there is a text for that attitude
+        (`attitude_texts`, core.prompts.TARS_ATTITUDES), the generic rule is left out: that text is
+        what the closing note sends, and the two used to pull in different
+        directions ("no humor" vs a dry in-character remark). Verbosity has no attitude, so its
+        rule always stays.
+        """
+        covered = {key for key, text in (attitude_texts or {}).items() if text}
         rules = []
 
         mapping = [
-            (profile["avg_offtopic"], cls.offtopic_rule),
-            (profile["avg_provocation"], cls.provocation_rule),
-            (profile["avg_spam"], cls.spam_rule),
-            (profile["avg_rudeness"], cls.rudeness_rule),
-            (profile["avg_verbosity"], cls.verbosity_rule),
+            (profile["avg_offtopic"], cls.offtopic_rule, "offtopic"),
+            (profile["avg_provocation"], cls.provocation_rule, "provocative"),
+            (profile["avg_spam"], cls.spam_rule, "spammer"),
+            (profile["avg_rudeness"], cls.rudeness_rule, "rude"),
+            (profile["avg_verbosity"], cls.verbosity_rule, None),
         ]
 
-        for value, fn in mapping:
-            level = cls.quantize(value)
-            rule = fn(level)
+        for value, fn, attitude in mapping:
+            if attitude in covered:
+                continue
+            rule = fn(cls.quantize(value))
             if rule:
                 rules.append(rule)
 
-        familiarity = cls.familiarity_rule(profile.get("message_count", 0))
-        if familiarity:
+        count = profile.get("message_count", 0)
+        familiarity_key = (
+            "newcomer" if count < cls.NEWCOMER_THRESHOLD else "regular" if count >= cls.REGULAR_THRESHOLD else None
+        )
+        familiarity = cls.familiarity_rule(count)
+        if familiarity and familiarity_key not in covered:
             rules.append(familiarity)
 
-        depth = cls.depth_rule((profile.get("facts") or {}).get("experience", ""))
-        if depth:
+        experience = str((profile.get("facts") or {}).get("experience", "")).strip().lower()
+        depth_key = "expert" if experience in ("advanced", "pro") else "beginner" if experience == "beginner" else None
+        depth = cls.depth_rule(experience)
+        if depth and depth_key not in covered:
             rules.append(depth)
 
         if not rules:

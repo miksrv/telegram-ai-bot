@@ -75,7 +75,6 @@ def test_inflected_not_matched_as_substring():
     assert is_calling_tars("контарса нет такого слова") is False
 
 
-def test_active_persona_name_triggers_with_inflections():
-    # conftest pins PERSONA=peasant, whose file declares the "микул" stem
-    assert is_calling_tars("Микула, что там на небе?") is True
-    assert is_calling_tars("спроси у микулы") is True
+def test_only_tars_names_trigger():
+    # The former "Микула" persona's name no longer calls the bot.
+    assert is_calling_tars("Микула, что там на небе?") is False

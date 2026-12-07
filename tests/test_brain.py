@@ -1,17 +1,16 @@
-import dataclasses
 import json
 import logging
 
 import pytest
 
 from core.brain import TARSBrain
-from core.persona import load_persona
 
 
 @pytest.fixture(autouse=True)
-def _persona_without_reminder(monkeypatch):
-    """These tests pin the exact messages[] layout; the reminder/attitude turn is covered in test_persona."""
-    monkeypatch.setattr("core.brain.persona", dataclasses.replace(load_persona("tars"), reminder="", attitudes={}))
+def _no_reminder_or_attitudes(monkeypatch):
+    """These tests pin the exact messages[] layout; the reminder/attitude turn is covered in test_character."""
+    monkeypatch.setattr("core.brain.TARS_REMINDER", "")
+    monkeypatch.setattr("core.brain.TARS_ATTITUDES", {})
 
 
 def make_brain() -> TARSBrain:
@@ -204,11 +203,11 @@ def test_analyze_image_prunes_history_and_builds_multimodal_turn(monkeypatch):
 
 
 def test_analyze_image_attaches_photo_to_user_turn_when_reminder_follows(monkeypatch):
-    """The persona reminder comes after the user turn; the image must still go into the user turn."""
+    """The reminder comes after the user turn; the image must still go into the user turn."""
     from core import brain as brain_mod
 
     captured = {}
-    monkeypatch.setattr(brain_mod, "persona", dataclasses.replace(load_persona("tars"), reminder="Stay TARS."))
+    monkeypatch.setattr(brain_mod, "TARS_REMINDER", "Stay TARS.")
     monkeypatch.setattr(brain_mod.session, "get", lambda *a, **k: _FakeImg())
 
     def fake_call(self, model, messages, **kw):
@@ -651,7 +650,7 @@ def test_earlier_messages_block_falls_back_to_db_supplement(monkeypatch):
 
     monkeypatch.setattr(brain_mod, "PERSONALIZATION_EARLIER_MESSAGES_COUNT", 3)
     monkeypatch.setattr(brain_mod.memory, "get_user_earlier_messages", lambda cid, uid, limit: ["из памяти"])
-    monkeypatch.setattr(brain_mod, "get_recent_user_messages", lambda cid, uid, limit: ["из базы данных"])
+    monkeypatch.setattr(brain_mod, "get_recent_user_messages", lambda cid, uid, limit, **kw: ["из базы данных"])
 
     block = make_brain()._build_earlier_messages_block(1, 2, chat_history=[])
     assert "из памяти" in block
@@ -721,8 +720,8 @@ def test_full_update_interval_setting_is_respected(monkeypatch):
 
     monkeypatch.setattr(brain_mod, "PROFILE_FULL_UPDATE_INTERVAL", 2)
 
-    def fake_build_user_context(self, chat_id, user_id, identity):
-        return [], "ID", "PROFILE", {"message_count": 2}, {}
+    def fake_build_user_context(self, chat_id, user_id, identity, message_id=None):
+        return [], "ID", "PROFILE", {"message_count": 2}, {}, []
 
     monkeypatch.setattr(brain_mod.TARSBrain, "_build_user_context", fake_build_user_context)
 
@@ -750,8 +749,8 @@ def test_full_update_interval_skips_on_off_turns(monkeypatch):
 
     monkeypatch.setattr(brain_mod, "PROFILE_FULL_UPDATE_INTERVAL", 3)
 
-    def fake_build_user_context(self, chat_id, user_id, identity):
-        return [], "ID", "PROFILE", {"message_count": 1}, {}
+    def fake_build_user_context(self, chat_id, user_id, identity, message_id=None):
+        return [], "ID", "PROFILE", {"message_count": 1}, {}, []
 
     monkeypatch.setattr(brain_mod.TARSBrain, "_build_user_context", fake_build_user_context)
 
@@ -791,3 +790,154 @@ def test_process_llm_response_treats_null_or_non_string_reply_as_error(monkeypat
         )
         assert reply is None
         assert err == brain_mod.LLM_BAD_RESPONSE_REPLY
+
+
+# --------------------------------------------------
+# Group context, speaker label, identity card, notes cap
+# --------------------------------------------------
+
+GROUP_PREFIX = "Meanwhile in the chat, since your last reply"
+
+
+def test_messages_array_places_group_context_before_labeled_current_turn():
+    history = [(1, "user", "привет"), (1, "assistant", "здравствуй")]
+    messages = make_brain()._build_messages_array(
+        history,
+        "как дела?",
+        "SYS",
+        user_names={1: "Анна"},
+        group_lines=["Борис: смотрели Юпитер?"],
+        current_name="Иван",
+    )
+
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "system", "user"]
+    assert messages[3]["content"].startswith(GROUP_PREFIX)
+    assert messages[3]["content"].endswith("Борис: смотрели Юпитер?")
+    assert messages[4] == {"role": "user", "content": "Иван: как дела?"}
+
+
+def test_messages_array_group_context_kept_for_reply_outside_window():
+    # A reply to the bot's old message drops history, but the fresh chatter still matters.
+    messages = make_brain()._build_messages_array(
+        [(1, "user", "старое")],
+        "а подробнее?",
+        "SYS",
+        reply_to_text="давний пост бота",
+        group_lines=["Анна: о чём это?"],
+        current_name="Иван",
+    )
+
+    assert [m["role"] for m in messages] == ["system", "system", "assistant", "user"]
+    assert messages[2]["content"] == "давний пост бота"
+    assert messages[3]["content"] == "Иван: а подробнее?"
+
+
+def test_messages_array_label_goes_before_quote_of_another_user():
+    messages = make_brain()._build_messages_array(
+        [], "согласен?", "SYS", reply_to_text="Луна сегодня яркая", reply_to_is_bot=False, current_name="Иван"
+    )
+    assert messages[-1]["content"] == 'Иван: (в ответ на сообщение: "Луна сегодня яркая")\nсогласен?'
+
+
+def test_messages_array_without_group_lines_or_name_unchanged():
+    messages = make_brain()._build_messages_array([], "вопрос", "SYS")
+    assert messages == [{"role": "system", "content": "SYS"}, {"role": "user", "content": "вопрос"}]
+
+
+def test_recent_group_lines_since_bot_reply_deduped_and_clipped(monkeypatch):
+    from core import brain as brain_mod
+
+    captured = {}
+
+    def fake_since(chat_id, since, limit, exclude_message_id=None):
+        captured.update(chat_id=chat_id, since=since, limit=limit, exclude=exclude_message_id)
+        return [
+            {"user_id": 1, "first_name": "Анна", "username": "", "text": "уже в окне"},
+            {"user_id": 2, "first_name": "", "username": "boris", "text": "б" * 500},
+            {"user_id": 3, "first_name": "", "username": "", "text": "  "},
+            {"user_id": 4, "first_name": "", "username": "", "text": "без имени"},
+        ]
+
+    monkeypatch.setattr(brain_mod, "get_chat_messages_since", fake_since)
+    monkeypatch.setattr(brain_mod.memory, "last_bot_message_at", lambda cid: 10**12)  # bot spoke "now"
+    monkeypatch.setattr(brain_mod, "GROUP_CONTEXT_MESSAGE_CHARS", 50)
+
+    lines, texts = make_brain()._recent_group_lines(-5, [(1, "user", "уже в окне")], message_id=77)
+
+    assert captured == {"chat_id": -5, "since": 10**12, "limit": brain_mod.GROUP_CONTEXT_MESSAGES, "exclude": 77}
+    assert lines == ["@boris: " + "б" * 49 + "…", "User#4: без имени"]
+    assert texts == {"б" * 500, "без имени"}
+
+
+def test_recent_group_lines_never_older_than_max_age(monkeypatch):
+    from core import brain as brain_mod
+
+    captured = {}
+    monkeypatch.setattr(brain_mod.memory, "last_bot_message_at", lambda cid: 0.0)  # bot never spoke
+    monkeypatch.setattr(brain_mod.time, "time", lambda: 100_000.0)
+    monkeypatch.setattr(
+        brain_mod, "get_chat_messages_since", lambda cid, since, limit, **kw: captured.update(since=since) or []
+    )
+
+    assert make_brain()._recent_group_lines(1, []) == ([], set())
+    assert captured["since"] == 100_000.0 - brain_mod.GROUP_CONTEXT_MAX_AGE_SECONDS
+
+
+def test_recent_group_lines_disabled_or_failing(monkeypatch):
+    from core import brain as brain_mod
+
+    def boom(*a, **kw):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(brain_mod, "get_chat_messages_since", boom)
+    assert make_brain()._recent_group_lines(1, []) == ([], set())
+
+    monkeypatch.setattr(brain_mod, "GROUP_CONTEXT_MESSAGES", 0)
+    assert make_brain()._recent_group_lines(1, []) == ([], set())
+
+
+def test_earlier_messages_block_skips_current_message_and_group_texts(monkeypatch):
+    from core import brain as brain_mod
+
+    captured = {}
+
+    def fake_db(cid, uid, limit, exclude_message_id=None):
+        captured["exclude"] = exclude_message_id
+        return ["уже в контексте группы", "по-настоящему раннее"]
+
+    monkeypatch.setattr(brain_mod.memory, "get_user_earlier_messages", lambda cid, uid, limit: [])
+    monkeypatch.setattr(brain_mod, "get_recent_user_messages", fake_db)
+
+    block = make_brain()._build_earlier_messages_block(
+        1, 2, chat_history=[], exclude_message_id=55, exclude_texts={"уже в контексте группы"}
+    )
+
+    assert captured["exclude"] == 55
+    assert "по-настоящему раннее" in block
+    assert "уже в контексте группы" not in block
+
+
+def test_format_identity_lists_only_set_fields():
+    card = TARSBrain._format_identity(
+        {"id": 5, "first_name": "Иван", "last_name": "", "username": "ivan", "language": ""}
+    )
+    assert card == "- Name: Иван\n- Username: @ivan\n"
+    assert "5" not in card
+    assert TARSBrain._format_identity({"id": 5}) == "- unknown\n"
+
+
+def test_display_name_falls_back_to_username():
+    assert TARSBrain._display_name({}, {"first_name": "Иван"}) == "Иван"
+    assert TARSBrain._display_name({"username": "ivan"}, {"first_name": ""}) == "@ivan"
+    assert TARSBrain._display_name({}, {}) == ""
+
+
+def test_notes_are_capped(monkeypatch):
+    from core import brain as brain_mod
+
+    monkeypatch.setattr(brain_mod, "PROFILE_NOTES_MAX_CHARS", 20)
+    notes = TARSBrain._normalize_notes("Наблюдает Луну с балкона и собирает телескоп")
+
+    assert len(notes) <= 20
+    assert notes.endswith("…")
+    assert TARSBrain._normalize_notes("коротко") == "коротко"
