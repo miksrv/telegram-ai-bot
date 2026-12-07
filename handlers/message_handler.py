@@ -10,7 +10,6 @@ from telebot import TeleBot, types
 
 from config.settings import (
     ADMIN_IDS,
-    BLOCKED_USER_IDS,
     PROACTIVE_CHAT_IDS,
     PROACTIVE_MIN_CHAR_COUNT,
     PROACTIVE_MIN_WORD_COUNT,
@@ -23,6 +22,7 @@ from core.llm import llm_engine
 from core.memory import memory
 from core.reactions import maybe_react
 from database.db import ensure_user_profile_exists, save_message
+from utils.blocklist import is_banned
 from utils.identity import extract_telegram_identity
 from utils.photo import extract_photo_url
 from utils.triggers import is_calling_tars, is_reply_to_bot
@@ -30,9 +30,9 @@ from utils.typing_action import typing_action
 
 
 def _quoted_text(quoted) -> str | None:
-    """Text of a quoted message, or None when its author is blacklisted (their words must not reach the LLM)."""
+    """Text of a quoted message, or None when its author is banned (their words must not reach the LLM)."""
     author = getattr(quoted, "from_user", None)
-    if author is not None and author.id in BLOCKED_USER_IDS:
+    if author is not None and is_banned(author.id):
         return None
     return quoted.text or quoted.caption
 
@@ -172,6 +172,7 @@ def handle_message(bot: TeleBot, message: types.Message, allowed_chat_ids: set):
                 reply_to_text=reply_to_text,
                 reply_to_is_bot=reply_to_is_bot,
                 photo_from_reply=photo_from_reply,
+                message_id=message.message_id,
             )
         else:
             reply = brain.think(
@@ -181,6 +182,7 @@ def handle_message(bot: TeleBot, message: types.Message, allowed_chat_ids: set):
                 identity=identity,
                 reply_to_text=reply_to_text,
                 reply_to_is_bot=reply_to_is_bot,
+                message_id=message.message_id,
             )
 
     # --- Send reply ---

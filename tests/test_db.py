@@ -1,4 +1,5 @@
 from database.db import (
+    get_chat_messages_since,
     get_display_names,
     get_image_usage_count,
     get_recent_user_messages,
@@ -475,3 +476,36 @@ def test_malformed_profile_sample_keeps_the_previous_average():
     assert after["avg_friendliness"] == before["avg_friendliness"]
     assert after["avg_rudeness"] == before["avg_rudeness"]
     assert after["avg_spam"] > before["avg_spam"]
+
+
+def test_get_recent_user_messages_excludes_given_message_id():
+    chat_id = _unique_chat_id()
+    user = 9_000_614
+    save_message(chat_id, user, 10, "A", "a", "раньше")
+    save_message(chat_id, user, 11, "A", "a", "текущее")
+
+    assert get_recent_user_messages(chat_id, user, limit=5, exclude_message_id=11) == ["раньше"]
+
+
+# --------------------------------------------------
+# get_chat_messages_since — group context for the conversational path
+# --------------------------------------------------
+
+
+def test_get_chat_messages_since_filters_time_excludes_current_and_limits(monkeypatch):
+    import database.db as db
+
+    chat_id = _unique_chat_id()
+    clock = iter([100, 200, 300, 400, 500])
+    monkeypatch.setattr(db.time, "time", lambda: next(clock))
+    save_message(chat_id, 1, 1, "Старый", "", "до реплики бота")  # t=100
+    save_message(chat_id, 2, 2, "Анна", "anna", "первое после")  # t=200
+    save_message(chat_id, 3, 3, "", "boris", "второе после")  # t=300
+    save_message(chat_id, 2, 4, "Анна", "anna", "третье после")  # t=400
+    save_message(chat_id, 4, 5, "Иван", "", "текущее")  # t=500
+
+    rows = get_chat_messages_since(chat_id, since=150, limit=2, exclude_message_id=5)
+
+    assert [r["text"] for r in rows] == ["второе после", "третье после"]
+    assert rows[0] == {"user_id": 3, "first_name": "", "username": "boris", "text": "второе после"}
+    assert get_chat_messages_since(chat_id, since=150, limit=0) == []
