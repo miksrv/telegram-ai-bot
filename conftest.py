@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from unittest.mock import MagicMock
 
 # Must be set before any project module is imported.
@@ -26,8 +27,9 @@ os.environ.setdefault("OPENAI_API_KEY", "")
 # functions directly and don't depend on this flag.
 os.environ.setdefault("IMAGE_GEN_ENABLED", "false")
 
-# Pin the persona so a developer's local .env cannot change prompt/trigger assertions.
-os.environ.setdefault("PERSONA", "peasant")
+# Tests write to SQLite (profiles, messages, memory):
+# keep them in a throwaway directory instead of the real data/ database.
+os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(prefix="tars-tests-"), "tars_test.db")
 
 # Stub out telebot if the package is not installed (e.g. running tests without
 # the full venv). In CI requirements.txt is installed so the real package is used.

@@ -147,7 +147,7 @@ def test_build_prompt_rules_includes_depth_rule_from_facts():
 
 
 # --------------------------------------------------
-# attitudes (mood + reputation -> persona attitude keys)
+# attitudes (mood + reputation -> attitude keys)
 # --------------------------------------------------
 
 
@@ -217,7 +217,7 @@ def test_attitude_note_uses_persona_texts_and_skips_unknown_keys():
     assert "(Миша)" in note
     assert "- friend (still, from a recent message): Be warm." in note
     assert "newcomer" not in note
-    assert "just now" not in note  # no reactive texts for this persona
+    assert "just now" not in note  # no reactive texts given
     assert PersonalityEngine.build_attitude_note(p, {}, "Миша", _NOW) == ""
 
 
@@ -226,3 +226,40 @@ def test_attitude_note_covers_the_tone_of_the_message_being_answered():
     note = PersonalityEngine.build_attitude_note(_att_profile(), {"rude": "Take offence.", "friend": "Be warm."})
     assert "just now" in note and "- rude: Take offence." in note
     assert "friend" not in note and "friendly" not in note
+
+
+# --------------------------------------------------
+# build_prompt_rules() with attitude texts: a generic rule is left out when
+# an attitude text covers the same signal (the closing note sends it).
+# --------------------------------------------------
+
+_ALL_ATTITUDES = {
+    key: "text" for key in ("rude", "provocative", "offtopic", "spammer", "newcomer", "regular", "expert", "beginner")
+}
+
+
+def test_rules_covered_by_persona_attitudes_are_dropped():
+    profile = _profile(avg_offtopic=0.9, avg_provocation=0.9, avg_spam=0.9, avg_rudeness=0.9, message_count=0)
+    profile["facts"] = {"experience": "pro"}
+
+    result = PersonalityEngine.build_prompt_rules(profile, _ALL_ATTITUDES)
+
+    # Only the verbosity rule has no attitude counterpart.
+    assert result == "Adaptive response behavior:\n- " + PersonalityEngine.verbosity_rule(0)
+
+
+def test_rules_kept_when_persona_has_no_text_for_that_attitude():
+    profile = _profile(avg_rudeness=0.9, avg_offtopic=0.9, message_count=50)
+    attitudes = {"offtopic": "text", "rude": ""}  # an empty text does not count
+
+    result = PersonalityEngine.build_prompt_rules(profile, attitudes)
+
+    assert PersonalityEngine.rudeness_rule(9) in result
+    assert PersonalityEngine.offtopic_rule(9) not in result
+    assert PersonalityEngine.familiarity_rule(50) in result  # no "regular" text
+
+
+def test_rules_without_attitude_texts_unchanged():
+    profile = _profile(avg_rudeness=0.9, message_count=0)
+    assert PersonalityEngine.build_prompt_rules(profile) == PersonalityEngine.build_prompt_rules(profile, {})
+    assert PersonalityEngine.familiarity_rule(0) in PersonalityEngine.build_prompt_rules(profile)

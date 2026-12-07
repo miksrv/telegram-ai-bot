@@ -11,7 +11,7 @@ import sqlite3
 import time
 from typing import Any, Dict, Optional
 
-from config.settings import BLOCKED_USER_IDS, DB_PATH, PROFILE_EMA_ALPHA
+from config.settings import DB_PATH, PROFILE_EMA_ALPHA, PROFILE_MAX_INTERESTS
 
 # ==========================================================
 # DATABASE CONNECTION
@@ -62,7 +62,8 @@ def _init_db():
                 avg_friendliness REAL DEFAULT 0.0,
                 mood TEXT DEFAULT '',
                 mood_turns INTEGER DEFAULT 0,
-                mood_at INTEGER DEFAULT 0
+                mood_at INTEGER DEFAULT 0,
+                banned_at INTEGER DEFAULT 0
             );
         """
         )
@@ -76,6 +77,8 @@ def _init_db():
             ("mood", "TEXT DEFAULT ''"),
             ("mood_turns", "INTEGER DEFAULT 0"),
             ("mood_at", "INTEGER DEFAULT 0"),
+            # Ban flag: 0 = not banned, otherwise the Unix time of the ban (see ban_user).
+            ("banned_at", "INTEGER DEFAULT 0"),
         ):
             if col not in existing_profile_cols:
                 conn.execute(f"ALTER TABLE user_profile ADD COLUMN {col} {ddl}")
@@ -344,7 +347,7 @@ def update_user_profile(user_id: int, profile_update: Dict[str, Any]):
     avg_verbosity = ema(profile["avg_verbosity"], profile_update.get("verbosity", 0.5))
     avg_friendliness = ema(profile["avg_friendliness"], profile_update.get("friendliness", 0))
 
-    # Merge interests newest-first with a stable dedup, capped at 20. Putting
+    # Merge interests newest-first with a stable dedup, capped at PROFILE_MAX_INTERESTS. Putting
     # incoming before existing means that when the cap is hit the OLDEST entries
     # are dropped, not the freshest — and order is deterministic (unlike a set).
     incoming_interests = profile_update.get("interests", [])
@@ -359,7 +362,7 @@ def update_user_profile(user_id: int, profile_update: Dict[str, Any]):
         if key and key not in seen:
             seen.add(key)
             merged.append(key)
-    merged = merged[:20]
+    merged = merged[:PROFILE_MAX_INTERESTS]
     interests_str = json.dumps(merged, ensure_ascii=False)
 
     with get_connection() as conn:
@@ -548,12 +551,13 @@ def save_message(
         conn.commit()
 
 
+_NOT_BANNED_SQL = " AND user_id NOT IN (SELECT user_id FROM user_profile WHERE banned_at > 0)"
+
+
 def _blocked_user_clause() -> tuple:
-    """Returns (sql_fragment, params) excluding BLOCKED_USER_IDS rows from a `messages` query."""
-    blocked = sorted(BLOCKED_USER_IDS)
-    if not blocked:
-        return "", ()
-    return f" AND user_id NOT IN ({','.join('?' * len(blocked))})", tuple(blocked)
+    """Returns (sql_fragment, params) excluding banned users' rows from a `messages` query. Rows saved
+    before a ban stay in the table but never reach a prompt or a reply target."""
+    return _NOT_BANNED_SQL, ()
 
 
 def get_recent_messages(chat_id: int, limit: int) -> list:
@@ -579,13 +583,42 @@ def get_recent_messages(chat_id: int, limit: int) -> list:
         conn.close()
 
 
-def get_recent_user_messages(chat_id: int, user_id: int, limit: int) -> list:
+def get_chat_messages_since(chat_id: int, since: int, limit: int, exclude_message_id: int = None) -> list:
+    """
+    Returns up to `limit` most recent chat messages with `timestamp > since`, oldest-first,
+    as dicts with keys user_id, first_name, username, text. `exclude_message_id` (a Telegram
+    message id) leaves out the message currently being answered, which the observe block has
+    already saved.
+    """
+    if limit <= 0:
+        return []
+    conn = get_connection()
+    try:
+        clause, params = _blocked_user_clause()
+        rows = conn.execute(
+            f"""
+            SELECT user_id, first_name, username, text
+            FROM messages
+            WHERE chat_id = ? AND timestamp > ? AND telegram_message_id != ?{clause}
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+        """,
+            (chat_id, int(since), exclude_message_id if exclude_message_id is not None else -1, *params, limit),
+        ).fetchall()
+        return [{"user_id": r[0], "first_name": r[1], "username": r[2], "text": r[3]} for r in reversed(rows)]
+    finally:
+        conn.close()
+
+
+def get_recent_user_messages(chat_id: int, user_id: int, limit: int, exclude_message_id: int = None) -> list:
     """
     Returns up to `limit` most recent messages from a single user in a chat,
     ordered oldest-first — a DB supplement for the per-user "earlier messages"
     background block when the in-RAM memory deque doesn't hold enough of this
     user's own turns. Only populated for chats observed via PROACTIVE_CHAT_IDS
-    (see the observe block in handlers/message_handler.py).
+    (see the observe block in handlers/message_handler.py). `exclude_message_id`
+    (a Telegram message id) leaves out the message currently being answered, which
+    the observe block saves before the bot replies.
     """
     if limit <= 0:
         return []
@@ -596,11 +629,11 @@ def get_recent_user_messages(chat_id: int, user_id: int, limit: int) -> list:
             f"""
             SELECT text
             FROM messages
-            WHERE chat_id = ? AND user_id = ?{clause}
+            WHERE chat_id = ? AND user_id = ? AND telegram_message_id != ?{clause}
             ORDER BY timestamp DESC
             LIMIT ?
         """,
-            (chat_id, user_id, *params, limit),
+            (chat_id, user_id, exclude_message_id if exclude_message_id is not None else -1, *params, limit),
         ).fetchall()
         return [r[0] for r in reversed(rows)]
     finally:
@@ -698,6 +731,102 @@ def ensure_user_profile_exists(
             (user_id, first_name, last_name, username, int(time.time())),
         )
         conn.commit()
+
+
+# ==========================================================
+# BANS
+# ==========================================================
+
+
+def is_user_banned(user_id: int) -> bool:
+    """True if the user is banned. Checked on every incoming message (the gate in
+    services/telegram_service.py), so it is a single primary-key lookup."""
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT banned_at FROM user_profile WHERE user_id = ?", (user_id,)).fetchone()
+        return bool(row and row[0])
+    finally:
+        conn.close()
+
+
+def get_banned_among(user_ids) -> set:
+    """The banned users among `user_ids`, in one query. Used to drop a banned user's turns from the
+    in-RAM chat memory, which still holds what they wrote before the ban."""
+    ids = [uid for uid in set(user_ids) if uid]
+    if not ids:
+        return set()
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT user_id FROM user_profile WHERE banned_at > 0 AND user_id IN ({placeholders})", ids
+        ).fetchall()
+        return {r[0] for r in rows}
+    finally:
+        conn.close()
+
+
+def ban_user(user_id: int) -> bool:
+    """Bans a user by Telegram ID, creating a bare profile row if the bot has never seen them.
+    Returns False if they were already banned."""
+    now = int(time.time())
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_profile(user_id, last_updated) VALUES (?, ?)",
+            (user_id, now),
+        )
+        cursor = conn.execute(
+            "UPDATE user_profile SET banned_at = ? WHERE user_id = ? AND COALESCE(banned_at, 0) = 0",
+            (now, user_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def unban_user(user_id: int) -> bool:
+    """Lifts a ban. Returns False if the user was not banned."""
+    with get_connection() as conn:
+        cursor = conn.execute("UPDATE user_profile SET banned_at = 0 WHERE user_id = ? AND banned_at > 0", (user_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_banned_users() -> list:
+    """Banned users, most recent ban first: dicts with user_id, first_name, username, banned_at."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT user_id, first_name, username, banned_at
+            FROM user_profile WHERE banned_at > 0
+            ORDER BY banned_at DESC
+        """
+        ).fetchall()
+        return [{"user_id": r[0], "first_name": r[1] or "", "username": r[2] or "", "banned_at": r[3]} for r in rows]
+    finally:
+        conn.close()
+
+
+def find_users_by_username(username: str) -> list:
+    """Profiles whose Telegram username matches (case-insensitive, without "@"). Usernames are only
+    known for people who wrote where the bot sees it; Telegram itself offers bots no lookup.
+    More than one row is possible when a username moved to another account."""
+    username = username.strip().lstrip("@")
+    if not username:
+        return []
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT user_id, first_name, username, banned_at
+            FROM user_profile WHERE username = ? COLLATE NOCASE
+            ORDER BY last_updated DESC
+        """,
+            (username,),
+        ).fetchall()
+        return [{"user_id": r[0], "first_name": r[1] or "", "username": r[2] or "", "banned_at": r[3]} for r in rows]
+    finally:
+        conn.close()
 
 
 # ==========================================================

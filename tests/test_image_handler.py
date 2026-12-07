@@ -225,3 +225,33 @@ def test_delivery_failure_after_success_does_not_release_slot(monkeypatch):
 
     assert released == []  # slot stays consumed — the attempt was still counted
     assert any("учтена в дневном лимите" in r for r in bot.replies)
+
+
+# --------------------------------------------------
+# Private chat: images cost money, so only admins may generate them in a DM
+# --------------------------------------------------
+
+
+def test_private_image_refused_for_non_admin(monkeypatch):
+    monkeypatch.setattr(image_handler, "ADMIN_IDS", {1})
+    reserved = []
+    monkeypatch.setattr(image_handler.db, "try_reserve_image_slot", lambda *a: reserved.append(a) or True)
+    bot = _FakeBot()
+
+    message = _FakeMessage("/image комета", chat_id=42, user_id=42, chat_type="private")
+    image_handler.handle_image(bot, message, ALLOWED)
+
+    assert bot.replies == [image_handler.PRIVATE_IMAGE_TEXT]
+    assert "@astronom_chat" in image_handler.PRIVATE_IMAGE_TEXT
+    assert reserved == []  # quota untouched, OpenAI never called
+
+
+def test_private_image_allowed_for_admin(monkeypatch):
+    monkeypatch.setattr(image_handler, "ADMIN_IDS", {42})
+    bot = _FakeBot()
+
+    message = _FakeMessage("/image", chat_id=42, user_id=42, chat_type="private")
+    image_handler.handle_image(bot, message, ALLOWED)
+
+    # Past the private-chat gate: an empty prompt gets the usage hint, not the refusal.
+    assert bot.replies == [image_handler._USAGE_TEXT]

@@ -1,24 +1,31 @@
 import base64
 import json
 import logging
+import time
 from datetime import datetime
 
 import requests
 
 from config.settings import (
+    GROUP_CONTEXT_MAX_AGE_SECONDS,
+    GROUP_CONTEXT_MESSAGE_CHARS,
+    GROUP_CONTEXT_MESSAGES,
     MAX_INPUT_CHARS,
     PERSONALIZATION_EARLIER_MESSAGE_CHARS,
     PERSONALIZATION_EARLIER_MESSAGES_COUNT,
     PROACTIVE_CONTEXT_MESSAGES,
     PROACTIVE_MIN_CONTEXT_MESSAGES,
     PROFILE_FULL_UPDATE_INTERVAL,
+    PROFILE_MAX_INTERESTS,
+    PROFILE_NOTES_MAX_CHARS,
 )
 from core.llm import llm_engine
 from core.llm.base import LLMEmptyResponseError
 from core.memory import memory
-from core.persona import persona
 from core.personality_engine import PersonalityEngine
 from core.prompts import (
+    TARS_ATTITUDES,
+    TARS_REMINDER,
     build_general_system_prompt,
     build_me_prompt,
     build_proactive_prompt,
@@ -26,8 +33,9 @@ from core.prompts import (
     build_reply_only_system_prompt,
     get_vision_prompt,
 )
-from database.db import get_recent_messages, get_recent_user_messages
+from database.db import get_chat_messages_since, get_recent_messages, get_recent_user_messages
 from database.profile_repo import (
+    db_get_banned_among,
     db_get_display_names,
     db_get_user_profile,
     db_increment_message_count,
@@ -63,12 +71,14 @@ class TARSBrain:
     # --------------------------------------------------
     # TEXT THINKING
     # --------------------------------------------------
-    def think(self, chat_id, user_id, user_message, identity, reply_to_text=None, reply_to_is_bot=True):
+    def think(
+        self, chat_id, user_id, user_message, identity, reply_to_text=None, reply_to_is_bot=True, message_id=None
+    ):
 
         user_message = user_message[:MAX_INPUT_CHARS]
 
-        chat_history, identity_block, profile_summary, profile, user_names = self._build_user_context(
-            chat_id, user_id, identity
+        chat_history, identity_block, profile_summary, profile, user_names, group_lines = self._build_user_context(
+            chat_id, user_id, identity, message_id
         )
 
         # Full profile update on first message (msg_count==0) and every Nth thereafter
@@ -87,6 +97,8 @@ class TARSBrain:
             reply_to_is_bot,
             user_names,
             attitude_note=self._attitude_note(profile),
+            group_lines=group_lines,
+            current_name=self._display_name(profile, identity),
         )
 
         try:
@@ -131,11 +143,12 @@ class TARSBrain:
         reply_to_text=None,
         reply_to_is_bot=True,
         photo_from_reply=False,
+        message_id=None,
     ):
 
         try:
-            chat_history, identity_block, profile_summary, profile, user_names = self._build_user_context(
-                chat_id, user_id, identity
+            chat_history, identity_block, profile_summary, profile, user_names, group_lines = self._build_user_context(
+                chat_id, user_id, identity, message_id
             )
 
             want_full_update = profile["message_count"] % PROFILE_FULL_UPDATE_INTERVAL == 0
@@ -155,6 +168,7 @@ class TARSBrain:
             # image — drop it. Otherwise the image accompanies the live conversation, so
             # keep the rolling context.
             history = [] if photo_from_reply else chat_history
+            group_lines = [] if photo_from_reply else group_lines
 
             # Reuse the text path's conversation builder so the image turn gets the same
             # global context, ancient-reply pruning, and quote handling. Its final user
@@ -167,6 +181,8 @@ class TARSBrain:
                 reply_to_is_bot,
                 user_names,
                 attitude_note=self._attitude_note(profile),
+                group_lines=group_lines,
+                current_name=self._display_name(profile, identity),
             )
 
             img = session.get(image_url, timeout=15)
@@ -174,7 +190,7 @@ class TARSBrain:
 
             image_b64 = base64.b64encode(img.content).decode()
 
-            # The final user turn (a persona reminder system turn may follow it).
+            # The final user turn (the reminder system turn may follow it).
             last_user = max(i for i, m in enumerate(messages) if m["role"] == "user")
             final_text = messages[last_user]["content"]
             messages[last_user] = {
@@ -316,27 +332,32 @@ class TARSBrain:
         non-primitive bind parameters); anything else is dropped with a warning.
         """
         if isinstance(notes, str):
-            return notes.strip()
+            return TARSBrain._clip(notes.strip(), PROFILE_NOTES_MAX_CHARS)
         if isinstance(notes, (dict, list)):
-            return json.dumps(notes, ensure_ascii=False)
+            return TARSBrain._clip(json.dumps(notes, ensure_ascii=False), PROFILE_NOTES_MAX_CHARS)
         if notes is None or notes == "":
             return ""
         logging.warning(f"Ignoring notes of unexpected type {type(notes).__name__}: {notes!r}")
         return ""
 
+    @staticmethod
+    def _clip(text: str, limit: int) -> str:
+        """Cuts `text` to at most `limit` characters, at a word boundary when one is near, adding "…"."""
+        if limit <= 0 or len(text) <= limit:
+            return text
+        cut = text[: limit - 1]
+        space = cut.rfind(" ")
+        if space > limit * 0.6:
+            cut = cut[:space]
+        return cut.rstrip(" ,;:.") + "…"
+
     # --------------------------------------------------
     # Context building (for both text and vision)
     # --------------------------------------------------
-    def _build_user_context(self, chat_id, user_id, identity):
-        chat_history = memory.get_chat_history(chat_id)
+    def _build_user_context(self, chat_id, user_id, identity, message_id=None):
+        chat_history = self._without_banned(memory.get_chat_history(chat_id))
 
-        identity_block = (
-            f"- Telegram ID: {identity.get('id')}\n"
-            f"- First name: {identity.get('first_name')}\n"
-            f"- Last name: {identity.get('last_name')}\n"
-            f"- Username: @{identity.get('username')}\n"
-            f"- Language: {identity.get('language')}\n"
-        )
+        identity_block = self._format_identity(identity)
 
         profile = db_get_user_profile(user_id, identity)
 
@@ -346,21 +367,94 @@ class TARSBrain:
         window_user_ids = {uid for uid, role, _ in chat_history if role == "user"}
         user_names = db_get_display_names(window_user_ids) if window_user_ids else {}
 
-        dynamic_rules = PersonalityEngine.build_prompt_rules(profile)
+        dynamic_rules = PersonalityEngine.build_prompt_rules(profile, TARS_ATTITUDES)
         facts_line = self._format_facts(profile.get("facts") or {})
-        earlier_block = self._build_earlier_messages_block(chat_id, user_id, chat_history)
+        group_lines, group_texts = self._recent_group_lines(chat_id, chat_history, message_id)
+        earlier_block = self._build_earlier_messages_block(
+            chat_id, user_id, chat_history, exclude_message_id=message_id, exclude_texts=group_texts
+        )
 
-        profile_summary = (
-            dynamic_rules + "\n\n"
-            f"Interests: {', '.join(profile['interests']) or 'none'}\n"
-            f"Notes: {profile['notes'] or 'none'}"
+        interests = profile["interests"][:PROFILE_MAX_INTERESTS]
+        profile_summary = (dynamic_rules + "\n\n" if dynamic_rules else "") + (
+            f"Interests: {', '.join(interests) or 'none'}\n" f"Notes: {profile['notes'] or 'none'}"
         )
         if facts_line:
             profile_summary += f"\nFacts: {facts_line}"
         if earlier_block:
             profile_summary += f"\n{earlier_block}"
 
-        return chat_history, identity_block, profile_summary, profile, user_names
+        return chat_history, identity_block, profile_summary, profile, user_names, group_lines
+
+    @staticmethod
+    def _without_banned(chat_history: list) -> list:
+        """Drops a banned user's turns from the window. The ban gate stops new messages, but chat memory
+        still holds what they wrote before the ban, and the bot's answers to them (stored under their
+        user_id too) would repeat it. A DB error keeps the window as it is (logged)."""
+        ids = {uid for uid, _role, _text in chat_history if uid}
+        if not ids:
+            return chat_history
+        try:
+            banned = db_get_banned_among(ids)
+        except Exception:
+            logging.exception("Ban lookup for the chat window failed")
+            return chat_history
+        if not banned:
+            return chat_history
+        return [entry for entry in chat_history if entry[0] not in banned]
+
+    @staticmethod
+    def _format_identity(identity: dict) -> str:
+        """The asking user's Telegram identity for the user card: only the fields that are set
+        (the numeric id and empty fields told the model nothing)."""
+        name = " ".join(part for part in (identity.get("first_name"), identity.get("last_name")) if part)
+        lines = []
+        if name:
+            lines.append(f"- Name: {name}")
+        if identity.get("username"):
+            lines.append(f"- Username: @{identity['username']}")
+        if identity.get("language"):
+            lines.append(f"- Language: {identity['language']}")
+        return "\n".join(lines) + "\n" if lines else "- unknown\n"
+
+    @staticmethod
+    def _display_name(profile: dict, identity: dict) -> str:
+        """How the current speaker is labeled in the conversation, the same way history turns are
+        (first name, then @username)."""
+        name = (identity.get("first_name") or profile.get("first_name") or "").strip()
+        if name:
+            return name
+        username = (identity.get("username") or profile.get("username") or "").strip()
+        return f"@{username}" if username else ""
+
+    def _recent_group_lines(self, chat_id, chat_history, message_id=None):
+        """What people wrote in the chat since the bot last spoke, so a reply to "what do you think?"
+        knows the topic. Chat memory only holds turns the bot took part in; ordinary chatter lives in
+        the `messages` table (observed chats only). At most GROUP_CONTEXT_MESSAGES messages, none
+        older than GROUP_CONTEXT_MAX_AGE_SECONDS, each cut to GROUP_CONTEXT_MESSAGE_CHARS; the message
+        being answered and texts already in the conversation window are left out.
+
+        Returns (lines, texts): "Name: text" lines for the prompt and the full texts used, so the
+        earlier-messages block does not repeat them."""
+        if GROUP_CONTEXT_MESSAGES <= 0:
+            return [], set()
+        since = max(memory.last_bot_message_at(chat_id), time.time() - GROUP_CONTEXT_MAX_AGE_SECONDS)
+        try:
+            rows = get_chat_messages_since(chat_id, since, GROUP_CONTEXT_MESSAGES, exclude_message_id=message_id)
+        except Exception:
+            logging.exception(f"Failed to fetch recent group messages (chat={chat_id})")
+            return [], set()
+
+        window_texts = {(text or "").strip() for _uid, role, text in chat_history if role == "user"}
+        lines, texts = [], set()
+        for row in rows:
+            text = (row.get("text") or "").strip()
+            if not text or text in window_texts:
+                continue
+            name = row.get("first_name") or (f"@{row['username']}" if row.get("username") else "")
+            name = name or f"User#{row.get('user_id')}"
+            lines.append(f"{name}: {self._clip(text, GROUP_CONTEXT_MESSAGE_CHARS)}")
+            texts.add(text)
+        return lines, texts
 
     @staticmethod
     def _format_facts(facts: dict) -> str:
@@ -380,23 +474,32 @@ class TARSBrain:
 
         return "; ".join(parts)
 
-    def _build_earlier_messages_block(self, chat_id, user_id, chat_history) -> str:
+    def _build_earlier_messages_block(
+        self, chat_id, user_id, chat_history, exclude_message_id=None, exclude_texts=frozenset()
+    ) -> str:
         """Builds a terse, clearly-labeled background block of up to
         PERSONALIZATION_EARLIER_MESSAGES_COUNT of this user's own earlier
         messages that fell out of the rolling window — capped and char-truncated
         per the token-economy constraint. Returns "" when there is nothing to add.
+
+        `exclude_message_id` is the message being answered: the observe block has already
+        saved it, so without it the DB supplement would repeat the current message as an
+        "earlier" one. `exclude_texts` are texts already shown elsewhere (the group context).
         """
         count = PERSONALIZATION_EARLIER_MESSAGES_COUNT
         if count <= 0:
             return ""
 
         window_texts = {(text or "").strip() for uid, role, text in chat_history if role == "user" and uid == user_id}
+        window_texts |= set(exclude_texts)
 
         texts = memory.get_user_earlier_messages(chat_id, user_id, count)
 
         if len(texts) < count:
             try:
-                db_texts = get_recent_user_messages(chat_id, user_id, count - len(texts))
+                db_texts = get_recent_user_messages(
+                    chat_id, user_id, count - len(texts), exclude_message_id=exclude_message_id
+                )
                 texts = db_texts + texts  # DB rows are older than anything still in RAM
             except Exception:
                 logging.exception(f"Failed to fetch DB supplement for earlier messages (user={user_id})")
@@ -431,9 +534,21 @@ class TARSBrain:
         reply_to_is_bot: bool = True,
         user_names: dict = None,
         attitude_note: str = "",
+        group_lines: list = None,
+        current_name: str = "",
     ) -> list:
         messages = [{"role": "system", "content": system_content}]
         user_names = user_names or {}
+        # Recent chatter not addressed to the bot, just before the turns being answered.
+        group_turn = (
+            {
+                "role": "system",
+                "content": "Meanwhile in the chat, since your last reply (not addressed to you; background for "
+                "the message you are answering, oldest first):\n" + "\n".join(group_lines),
+            }
+            if group_lines
+            else None
+        )
 
         snippet = reply_to_text[:MAX_INPUT_CHARS].strip() if reply_to_text else ""
 
@@ -453,15 +568,21 @@ class TARSBrain:
         if snippet and not reply_to_is_bot:
             current_message = f'(в ответ на сообщение: "{snippet}")\n{current_message}'
 
+        # Labeled like the history turns, so in a group the model knows who is speaking now.
+        if current_name:
+            current_message = f"{current_name}: {current_message}"
+
         # Ancient reply: the user is answering an OLD message (a proactive post, an old
         # photo, or a turn already evicted from memory). The recent rolling history is
         # about a different topic and would only mislead the model, so drop it entirely
         # and anchor solely on the quoted message. This also trims tokens.
         if snippet and not in_window:
+            if group_turn:
+                messages.append(group_turn)
             if reply_to_is_bot:
                 messages.append({"role": "assistant", "content": snippet})
             messages.append({"role": "user", "content": current_message})
-            self._append_persona_reminder(messages, attitude_note)
+            self._append_reminder(messages, attitude_note)
             return messages
 
         last_assistant_text = None
@@ -473,6 +594,9 @@ class TARSBrain:
                 messages.append({"role": "assistant", "content": text})
                 last_assistant_text = text
 
+        if group_turn:
+            messages.append(group_turn)
+
         # In-window reply to the bot: surface the exact quoted turn as the immediately
         # preceding assistant message so the model answers the right one, unless it
         # already is the latest assistant turn.
@@ -480,24 +604,24 @@ class TARSBrain:
             messages.append({"role": "assistant", "content": snippet})
 
         messages.append({"role": "user", "content": current_message})
-        self._append_persona_reminder(messages, attitude_note)
+        self._append_reminder(messages, attitude_note)
         return messages
 
     @staticmethod
-    def _append_persona_reminder(messages: list, attitude_note: str = ""):
-        """Adds the persona's optional in-character reminder, plus how to treat this particular
-        person, as the last (system) turn, after the user's message. Earlier assistant turns (e.g.
-        written under another persona) pull the model toward their style more strongly than the
-        distant system prompt; only a note after the latest turn reliably outweighs them (tested
-        on gpt-4o-mini: placed before the user turn, the attitude note was mostly ignored)."""
-        content = "\n\n".join(part for part in (persona.reminder, attitude_note) if part)
+    def _append_reminder(messages: list, attitude_note: str = ""):
+        """Adds the in-character reminder, plus how to treat this particular person, as the last
+        (system) turn, after the user's message. Earlier assistant turns pull the model toward their
+        style more strongly than the distant system prompt; only a note after the latest turn reliably
+        outweighs them (tested on gpt-4o-mini: placed before the user turn, the attitude note was
+        mostly ignored)."""
+        content = "\n\n".join(part for part in (TARS_REMINDER, attitude_note) if part)
         if content:
             messages.append({"role": "system", "content": content})
 
     @staticmethod
     def _attitude_note(profile: dict) -> str:
-        """How the active persona treats this person (PersonalityEngine attitudes + persona texts)."""
-        return PersonalityEngine.build_attitude_note(profile, persona.attitudes, profile.get("first_name", ""))
+        """How TARS treats this person (PersonalityEngine attitudes + TARS_ATTITUDES texts)."""
+        return PersonalityEngine.build_attitude_note(profile, TARS_ATTITUDES, profile.get("first_name", ""))
 
     # --------------------------------------------------
     # LLM call abstraction (for both text and vision) — delegates to the
@@ -556,10 +680,10 @@ class TARSBrain:
             return None
 
     # --------------------------------------------------
-    # /me — how the persona sees the asking user
+    # /me — how the bot sees the asking user
     # --------------------------------------------------
     def describe_user(self, user_id: int, identity: dict):
-        """/me: how the active persona sees this user, from their profile and the attitude engine.
+        """/me: how the bot sees this user, from their profile and the attitude engine.
         Returns the reply text; LLM or DB failures map to the usual fixed failure replies."""
         try:
             raw = self._call_llm(
@@ -581,12 +705,12 @@ class TARSBrain:
             return LLM_FAILURE_REPLY
 
     def _describe_user_card(self, user_id: int, identity: dict) -> str:
-        """What the persona knows about this user, for the /me prompt."""
+        """What the bot knows about this user, for the /me prompt."""
         profile = db_get_user_profile(user_id, identity)
         name = profile.get("first_name") or identity.get("first_name") or ""
         attitude_lines = []
         for key, why in PersonalityEngine.attitudes(profile):
-            how = persona.attitudes.get(key)
+            how = TARS_ATTITUDES.get(key)
             attitude_lines.append(f"- {key} ({why}): {how}" if how else f"- {key} ({why})")
         return "\n".join(
             [

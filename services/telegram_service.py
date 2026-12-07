@@ -10,6 +10,7 @@ from telebot.types import BotCommand, Message
 
 from config.settings import ALLOWED_CHAT_IDS, BOT_TOKEN
 from handlers import (
+    ban_handler,
     help_handler,
     image_handler,
     me_handler,
@@ -31,11 +32,20 @@ def init_bot() -> TeleBot:
     bot = TeleBot(BOT_TOKEN, parse_mode=None)
     bot.bot_id = bot.get_me().id  # Cache bot ID once at startup
 
-    # --- Blacklist gate: must stay first. telebot runs only the first matching handler, so a blocked
+    # --- Ban gate: must stay first. telebot runs only the first matching handler, so a banned
     # user's message (command, trigger, photo, anything) is swallowed here and never reaches the others.
     @bot.message_handler(func=is_blocked_user, content_types=["text", "photo"])
     def _blocked_user_handler(_message: Message):
         pass
+
+    # --- Admin moderation (private chat with the bot only; not in the public '/' menu) ---
+    @bot.message_handler(commands=["ban"])
+    def _ban_handler(message: Message):
+        ban_handler.handle_ban(bot, message)
+
+    @bot.message_handler(commands=["unban"])
+    def _unban_handler(message: Message):
+        ban_handler.handle_unban(bot, message)
 
     # --- Status command handler ---
     @bot.message_handler(commands=["status"])

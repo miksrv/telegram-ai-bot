@@ -29,6 +29,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config.settings import (
     ALLOWED_CHAT_IDS,
+    BOT_VERSION,
     CLEANUP_LOOP_INTERVAL_SECONDS,
     PROACTIVE_CHAT_IDS,
     PROACTIVE_ENABLED,
@@ -56,7 +57,7 @@ signal.signal(signal.SIGTERM, shutdown)
 
 # --- Main ---
 if __name__ == "__main__":
-    logging.info("TARS v1.1 Systems Online")
+    logging.info(f"TARS v{BOT_VERSION} Systems Online")
     logging.info(f"Allowed Chats: {len(ALLOWED_CHAT_IDS)}")
 
     mqtt_connected = start_mqtt(background=True)
