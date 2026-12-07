@@ -238,3 +238,60 @@ def test_chart_file_kept_when_send_fails(monkeypatch, tmp_path):
 
     # Send failed → file must survive so the result isn't lost.
     assert chart.exists()
+
+
+# ---------------------------------------------------------------------------
+# Access: star charts are free, so anyone may request them in a DM (with the spam cooldown)
+# ---------------------------------------------------------------------------
+
+
+class _AccessBot:
+    def __init__(self):
+        self.replies = []
+
+    def reply_to(self, message, text):
+        self.replies.append(text)
+
+
+def _access_msg(chat_type, chat_id=555, user_id=777):
+    return type(
+        "Msg",
+        (),
+        {
+            "chat": type("Chat", (), {"id": chat_id, "type": chat_type})(),
+            "from_user": type("User", (), {"id": user_id})(),
+        },
+    )()
+
+
+def test_private_chart_allowed_for_anyone(monkeypatch):
+    monkeypatch.setattr(starmap_handler, "ADMIN_IDS", set())
+    monkeypatch.setattr(starmap_handler, "is_starmap_online", lambda: True)
+    monkeypatch.setattr(starmap_handler.cooldowns, "allowed", lambda user_id: True)
+    bot = _AccessBot()
+    assert starmap_handler._precheck(bot, _access_msg("private"), allowed_chat_ids=set()) is True
+    assert bot.replies == []
+
+
+def test_private_chart_rate_limited_for_non_admin(monkeypatch):
+    monkeypatch.setattr(starmap_handler, "ADMIN_IDS", set())
+    monkeypatch.setattr(starmap_handler, "is_starmap_online", lambda: True)
+    monkeypatch.setattr(starmap_handler.cooldowns, "allowed", lambda user_id: False)
+    bot = _AccessBot()
+    assert starmap_handler._precheck(bot, _access_msg("private"), allowed_chat_ids=set()) is False
+    assert bot.replies == [starmap_handler._COOLDOWN_TEXT]
+
+
+def test_private_chart_admin_skips_cooldown(monkeypatch):
+    monkeypatch.setattr(starmap_handler, "ADMIN_IDS", {777})
+    monkeypatch.setattr(starmap_handler, "is_starmap_online", lambda: True)
+    monkeypatch.setattr(starmap_handler.cooldowns, "allowed", lambda user_id: False)
+    assert starmap_handler._precheck(_AccessBot(), _access_msg("private"), allowed_chat_ids=set()) is True
+
+
+def test_group_chart_still_limited_to_allowed_chats(monkeypatch):
+    monkeypatch.setattr(starmap_handler, "is_starmap_online", lambda: True)
+    bot = _AccessBot()
+    assert starmap_handler._precheck(bot, _access_msg("supergroup", chat_id=-1), allowed_chat_ids={-2}) is False
+    assert bot.replies == ["Доступ запрещён."]
+    assert starmap_handler._precheck(_AccessBot(), _access_msg("supergroup", chat_id=-2), allowed_chat_ids={-2})

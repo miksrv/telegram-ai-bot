@@ -27,6 +27,7 @@ from config.settings import (
     STARMAP_IMAGE_DIR,
     STARMAP_MAX_WAIT,
 )
+from core.cooldown import cooldowns
 from handlers.delivery import safe_delete, safe_reply
 from services.mqtt_service import (
     is_starmap_online,
@@ -82,12 +83,13 @@ def _next_request_id(map_type: str) -> str:
     return f"starmap_{map_type}_{int(time.time())}_{n}"
 
 
+_COOLDOWN_TEXT = "Слишком много запросов. Пожалуйста, подождите немного перед следующей картой."
+
+
 def _access_denied(message: types.Message, allowed_chat_ids: set) -> bool:
-    chat_id = message.chat.id
-    user_id = message.from_user.id
-    return (message.chat.type == "private" and user_id not in ADMIN_IDS) or (
-        chat_id not in allowed_chat_ids and message.chat.type != "private"
-    )
+    """Star charts come from our own starmap-service (no paid API), so anyone may request them in a
+    private chat with the bot; in groups only the allowed chats count."""
+    return message.chat.type != "private" and message.chat.id not in allowed_chat_ids
 
 
 def _precheck(bot: TeleBot, message: types.Message, allowed_chat_ids: set) -> bool:
@@ -98,6 +100,12 @@ def _precheck(bot: TeleBot, message: types.Message, allowed_chat_ids: set) -> bo
     if not is_starmap_online():
         bot.reply_to(message, "🛰 Сервис генерации карт сейчас недоступен. Попробуйте позже.")
         return False
+    # Open DMs must not let one person flood the chart service and the geocoding quota;
+    # the usual per-user spam cooldown applies there (admins exempt, groups unchanged).
+    if message.chat.type == "private" and message.from_user.id not in ADMIN_IDS:
+        if not cooldowns.allowed(message.from_user.id):
+            bot.reply_to(message, _COOLDOWN_TEXT)
+            return False
     return True
 
 

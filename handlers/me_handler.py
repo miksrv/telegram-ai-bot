@@ -1,6 +1,6 @@
 """
 Telegram /me Handler
-Handles /me — the bot describes, in its persona's voice, how it sees the asking user
+Handles /me — the bot describes, in its own voice, how it sees the asking user
 (profile, interests, notes and the attitude engine's view of them).
 """
 

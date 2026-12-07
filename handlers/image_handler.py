@@ -12,7 +12,7 @@ from io import BytesIO
 
 from telebot import TeleBot, types
 
-from config.settings import IMAGE_GEN_MAX_PER_DAY
+from config.settings import ADMIN_IDS, IMAGE_GEN_MAX_PER_DAY
 from core.cooldown import cooldowns
 from database import db
 from handlers.delivery import safe_delete, safe_reply
@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 
 _USAGE_TEXT = "Использование: /image <описание>\nНапример: /image космонавт верхом на комете, цифровая живопись"
 _COOLDOWN_TEXT = "Вы задаете слишком много вопросов. Пожалуйста, подождите немного перед следующим сообщением."
+# Each image is a paid OpenAI call, so outside the community chat only admins may generate them.
+PRIVATE_IMAGE_TEXT = (
+    "Генерация изображений доступна только в астрономическом чате 🙂\n"
+    "Присоединяйтесь к @astronom_chat и попробуйте /image там!"
+)
 
 
 def handle_image(bot: TeleBot, message: types.Message, allowed_chat_ids: set):
@@ -42,6 +47,10 @@ def handle_image(bot: TeleBot, message: types.Message, allowed_chat_ids: set):
     user_id = message.from_user.id
 
     if chat_id not in allowed_chat_ids and message.chat.type != "private":
+        return
+
+    if message.chat.type == "private" and user_id not in ADMIN_IDS:
+        bot.reply_to(message, PRIVATE_IMAGE_TEXT)
         return
 
     args = message.text.split(maxsplit=1)
