@@ -40,7 +40,10 @@ WEATHER_API_KEY = require_env("WEATHER_API_KEY")
 ALLOWED_CHAT_IDS = parse_chat_ids(require_env("ALLOWED_CHAT_IDS"))
 ADMIN_IDS = parse_chat_ids(require_env("ADMIN_IDS"), "ADMIN_IDS")
 # Users the bot completely ignores (optional, comma-separated numeric Telegram user IDs).
-BLOCKED_USER_IDS = parse_chat_ids(os.getenv("BLOCKED_USER_IDS", ""), "BLOCKED_USER_IDS", strict=True)
+# Bans used to be a BLOCKED_USER_IDS list here; they now live in the database (user_profile.banned_at,
+# managed with /ban and /unban). Warn so a leftover entry is not mistaken for an active ban.
+if os.getenv("BLOCKED_USER_IDS", "").strip():
+    logging.warning("BLOCKED_USER_IDS is no longer used: bans are stored in the database, use /ban in a DM")
 
 # --------------------------------------------------
 # LLM Engine
@@ -64,32 +67,21 @@ if LLM_ENGINE == "openai" and not OPENAI_API_KEY:
 
 GROQ_MODEL_TEXT = os.getenv("GROQ_MODEL_TEXT", "llama-3.3-70b-versatile")
 GROQ_MODEL_VISION = os.getenv("GROQ_MODEL_VISION", "meta-llama/llama-4-scout-17b-16e-instruct")
-OPENAI_MODEL_TEXT = os.getenv("OPENAI_MODEL_TEXT", "gpt-4o-mini")
-OPENAI_MODEL_VISION = os.getenv("OPENAI_MODEL_VISION", "gpt-4o-mini")
+OPENAI_MODEL_TEXT = os.getenv("OPENAI_MODEL_TEXT", "gpt-6-luna")
+OPENAI_MODEL_VISION = os.getenv("OPENAI_MODEL_VISION", "gpt-6-luna")
+# Only sent to reasoning models (gpt-6*). "none" keeps custom temperature/top_p
+# working and bills no reasoning tokens; other values: low/medium/high/xhigh.
+OPENAI_REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "none").strip().lower()
+if OPENAI_REASONING_EFFORT not in ("none", "low", "medium", "high", "xhigh"):
+    raise RuntimeError(
+        f"Unknown OPENAI_REASONING_EFFORT '{OPENAI_REASONING_EFFORT}', expected none/low/medium/high/xhigh"
+    )
 
 # --------------------------------------------------
-# Persona
+# Paths
 # --------------------------------------------------
-# Which personas/<name>.md file defines the bot's name, character and tone
-# (see core/persona.py). An unknown name fails at startup, like LLM_ENGINE.
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
-PERSONAS_DIR = os.path.join(BASE_DIR, "personas")
-PERSONA = os.getenv("PERSONA", "peasant").strip().lower()
-
-
-def list_personas(directory: str = PERSONAS_DIR) -> list:
-    """Keys (file names without .md) of the persona files in `directory`; empty if it is missing.
-    Lives here, not in core/persona.py, because that module imports this one."""
-    try:
-        return sorted(f[:-3] for f in os.listdir(directory) if f.endswith(".md"))
-    except OSError:
-        return []
-
-
-_available_personas = list_personas()
-if PERSONA not in _available_personas:
-    raise RuntimeError(f"Unknown PERSONA '{PERSONA}', available: {', '.join(_available_personas) or 'none'}")
 
 # --------------------------------------------------
 # Image generation (/image)
@@ -99,7 +91,7 @@ if PERSONA not in _available_personas:
 # core/llm/engine.py's provider registry.
 
 IMAGE_GEN_ENABLED = os.getenv("IMAGE_GEN_ENABLED", "true").lower() == "true"
-IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "gpt-image-2.5-sunburst")
+IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "gpt-image-2.6-sunburst")
 IMAGE_GEN_MAX_PER_DAY = int(os.getenv("IMAGE_GEN_MAX_PER_DAY", "5"))
 IMAGE_GEN_SIZE = os.getenv("IMAGE_GEN_SIZE", "1024x1024")
 
@@ -132,6 +124,19 @@ PROFILE_FULL_UPDATE_INTERVAL = int(os.getenv("PROFILE_FULL_UPDATE_INTERVAL", "3"
 # the system prompt. Kept small and char-truncated for token economy.
 PERSONALIZATION_EARLIER_MESSAGES_COUNT = int(os.getenv("PERSONALIZATION_EARLIER_MESSAGES_COUNT", "3"))
 PERSONALIZATION_EARLIER_MESSAGE_CHARS = int(os.getenv("PERSONALIZATION_EARLIER_MESSAGE_CHARS", "150"))
+
+# Group context: when the bot is addressed in a group, up to this many of the latest
+# ordinary chat messages (from the `messages` table, so only PROACTIVE_CHAT_IDS chats)
+# written since the bot's last reply are shown right before the user's message, so the
+# bot knows what people were discussing. Never older than GROUP_CONTEXT_MAX_AGE_SECONDS.
+# 0 disables it.
+GROUP_CONTEXT_MESSAGES = int(os.getenv("GROUP_CONTEXT_MESSAGES", "6"))
+GROUP_CONTEXT_MESSAGE_CHARS = int(os.getenv("GROUP_CONTEXT_MESSAGE_CHARS", "200"))
+GROUP_CONTEXT_MAX_AGE_SECONDS = int(os.getenv("GROUP_CONTEXT_MAX_AGE_SECONDS", str(3 * 3600)))
+
+# Caps on what the model keeps about a person (it tends to grow both without bound).
+PROFILE_MAX_INTERESTS = int(os.getenv("PROFILE_MAX_INTERESTS", "10"))
+PROFILE_NOTES_MAX_CHARS = int(os.getenv("PROFILE_NOTES_MAX_CHARS", "400"))
 
 # --------------------------------------------
 # Additional rate limit parameters
@@ -185,7 +190,8 @@ STARMAP_DELETE_AFTER_SEND = os.getenv("STARMAP_DELETE_AFTER_SEND", "false").lowe
 # Database
 # --------------------------------------------------
 
-DB_PATH = os.path.join(BASE_DIR, "data", "tars_user_profiles.db")
+# Overridable mainly so the test suite never writes into the real data/ database.
+DB_PATH = os.getenv("DB_PATH") or os.path.join(BASE_DIR, "data", "tars_user_profiles.db")
 
 # --------------------------------------------------
 # Versioning
